@@ -167,6 +167,13 @@ APA_SENTENCE_IN_AUTHORS_REGEX = re.compile(r"\.\s+\S")
 # "321(4):345-350" のような巻号ページ断片をタイトルとして採用しないための語らしさ判定。
 APA_TITLE_WORD_REGEX = re.compile(r"[A-Za-z]{3,}|[\u3040-\u30ff\u3400-\u9fff]")
 
+# Elsevier/Harvard style: "Author, A.B., Author, C., 2019. Title. J. Abbrev. 12, 34-45."
+HARVARD_HEAD_REGEX = re.compile(
+    r"^(?P<authors>.{3,600}?),\s*(?P<year>(?:19|20)\d{2})[a-z]?\.\s+(?P<rest>.+)$"
+)
+# 掲載誌は巻（"Nurs. 34," / "Health (Lond.) 15,"）の手前まで。
+HARVARD_VENUE_REGEX = re.compile(r"^(?P<venue>[^,]{2,150}?)\s+\d+\s*[,(]")
+
 # Colon-separated-author format (EndNote BMC/Vancouver output):
 # "Authors: Title. Journal Year, Vol(Issue):Pages." -- the author list is
 # immediately followed by a colon and then the title. This is only accepted when
@@ -231,6 +238,42 @@ def _split_apa(ref_line: str) -> dict[str, str] | None:
     }
 
 
+def _split_harvard(ref_line: str) -> dict[str, str] | None:
+    """Split an Elsevier/Harvard-style reference into author / year / title / venue parts."""
+    head = HARVARD_HEAD_REGEX.match(ref_line or "")
+    if not head:
+        return None
+    authors = head.group("authors").strip()
+    # 著者イニシャルを除いてもピリオド区切りの文が残るなら、その年は著者位置ではない。
+    if APA_SENTENCE_IN_AUTHORS_REGEX.search(APA_AUTHOR_INITIAL_REGEX.sub("", authors)):
+        return None
+    if not APA_AUTHOR_INITIAL_REGEX.search(authors) and not contains_japanese_text(authors):
+        return None
+    sentences = APA_SENTENCE_SPLIT_REGEX.split(head.group("rest").strip())
+    end = 1
+    while (
+        end < len(sentences)
+        and sentences[end - 1].rstrip().endswith(("?", "!"))
+    ):
+        end += 1
+    title = " ".join(sentences[:end]).strip().rstrip(".").strip()
+    if len(title) < 10 or not APA_TITLE_WORD_REGEX.search(title):
+        return None
+    tail = " ".join(sentences[end:]).strip()
+    venue_match = HARVARD_VENUE_REGEX.match(tail)
+    venue = venue_match.group("venue").strip(" ,.:;") if venue_match else ""
+    return {
+        "authors": authors,
+        "year": head.group("year"),
+        "title": title,
+        "venue": venue,
+    }
+
+
+def _split_styled(ref_line: str) -> dict[str, str] | None:
+    return _split_apa(ref_line) or _split_harvard(ref_line)
+
+
 def _colon_author_name_tokens(authors_raw: str) -> list[str] | None:
     """コロンより前の文字列を検査し、著者リストとして構造的に妥当なら姓+イニシャルの
     トークン列を返す。妥当でなければ None（colon-author 形式ではないと判断する）。"""
@@ -292,9 +335,9 @@ def extract_title_candidate(ref_line: str) -> str | None:
     if not ref_line:
         return None
     normalized = _normalize_reference_line(ref_line)
-    apa = _split_apa(normalized)
-    if apa:
-        return apa["title"]
+    styled = _split_styled(normalized)
+    if styled:
+        return styled["title"]
     return _title_from_segments(normalized)
 
 
@@ -403,9 +446,27 @@ def _authors_from_segment(author_segment: str) -> list[str]:
     return authors
 
 
+YEAR_REGEX = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+# Vancouver style: "J Clin Oncol 2021;39(19):2055-7" — year directly precedes the volume
+VANCOUVER_YEAR_REGEX = re.compile(r"(?<!\d)((?:19|20)\d{2})[a-z]?\s*[;:]\s*\d")
+
+
+def _is_locator_number(text: str, match: re.Match[str]) -> bool:
+    """True when a 4-digit number sits in a volume/issue/page slot rather than a year slot."""
+    prefix = text[: match.start()].rstrip()
+    return bool(prefix) and prefix[-1] in ":-–("
+
+
 def _extract_year(text: str) -> int | None:
-    years = re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", _normalize_reference_line(text))
-    return int(years[-1]) if years else None
+    normalized = _normalize_reference_line(text)
+    vancouver = VANCOUVER_YEAR_REGEX.search(normalized)
+    if vancouver:
+        return int(vancouver.group(1))
+    matches = list(YEAR_REGEX.finditer(normalized))
+    if not matches:
+        return None
+    outside_locators = [m for m in matches if not _is_locator_number(normalized, m)]
+    return int((outside_locators or matches)[-1].group(1))
 
 
 def _extract_volume_issue_page(text: str) -> tuple[str | None, str | None, str | None]:
@@ -450,18 +511,18 @@ def _extract_venue(ref_line: str, title: str | None) -> str | None:
 def parse_reference_metadata(ref_line: str) -> ReferenceRecord:
     normalized = _normalize_reference_line(ref_line)
     colon = _split_colon_author(normalized)
-    apa = _split_apa(normalized) if not colon else None
+    styled = _split_styled(normalized) if not colon else None
     if colon:
         title = colon["title"]
         authors = _authors_from_colon_name_tokens(colon["name_tokens"])
         year = int(colon["year"])
         venue = colon["venue"]
         volume, issue, page = colon["volume"], colon["issue"], colon["page"]
-    elif apa:
-        title = apa["title"]
-        authors = _authors_from_segment(apa["authors"])
-        year = int(apa["year"])
-        venue = apa["venue"]
+    elif styled:
+        title = styled["title"]
+        authors = _authors_from_segment(styled["authors"])
+        year = int(styled["year"])
+        venue = styled["venue"]
         volume, issue, page = _extract_volume_issue_page(normalized)
     else:
         title = _title_from_segments(normalized)
