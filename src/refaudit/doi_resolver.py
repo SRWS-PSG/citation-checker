@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 
 import requests
+from .transport import LookupLog, decode_json, get
 from .budget import NO_BUDGET, TimeBudget
 from .etiquette import build_user_agent
 
@@ -27,6 +28,12 @@ logger = logging.getLogger(__name__)
 DOIRA_API = "https://doi.org/doiRA"
 DATACITE_API = "https://api.datacite.org/dois"
 JALC_API = "https://api.japanlinkcenter.org/dois"
+
+
+def doi_source(method: str | None) -> str:
+    if method == "doi-ra":
+        return "doi-ra"
+    return {"doi-crossref": "crossref", "doi-datacite": "datacite"}.get(method, "doi.org")
 
 
 @dataclass
@@ -54,11 +61,18 @@ class DOIResolver:
     3. Fall back to doi.org content negotiation (universal)
     """
     
-    def __init__(self, pause_sec: float = 0.2, email: str | None = None, budget: TimeBudget | None = None):
+    def __init__(
+        self,
+        pause_sec: float = 0.2,
+        email: str | None = None,
+        budget: TimeBudget | None = None,
+        lookup_log: LookupLog | None = None,
+    ):
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": build_user_agent(email)})
         self.pause_sec = pause_sec
         self.budget = budget or NO_BUDGET
+        self.lookup_log = lookup_log or LookupLog()
 
     def _get_json(
         self,
@@ -74,10 +88,15 @@ class DOIResolver:
             req_headers = {**self.session.headers}
             if headers:
                 req_headers.update(headers)
-            r = self.session.get(url, params=params, headers=req_headers, timeout=self.budget.http_timeout(10.0))
-            r.raise_for_status()
+            r = get(
+                self.session, url, self.budget, self.lookup_log,
+                doi_source(source),
+                params=params, headers=req_headers,
+            )
             time.sleep(self.pause_sec)
-            return r.json()
+            # Content negotiation can redirect to a publisher's HTML page.
+            lookup_source = None if source == "doi-content-negotiation" else doi_source(source)
+            return decode_json(r, self.lookup_log, lookup_source)
         except requests.HTTPError as exc:
             resp = exc.response
             status = resp.status_code if resp is not None else "?"
@@ -87,7 +106,7 @@ class DOIResolver:
                 self.budget.mark_source_error(source, f"HTTP {status}: {body[:140]}")
             return None
         except requests.RequestException as exc:
-            logger.info("DOI resolver request failed for %s: %s", url, exc)
+            logger.info("DOI resolver request failed for %s: %s", url, type(exc).__name__)
             return None
     
     def detect_ra(self, doi: str) -> str | None:

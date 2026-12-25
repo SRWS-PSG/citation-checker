@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 
 import requests
 
+from .transport import LookupLog, get
 from .budget import NO_BUDGET, TimeBudget
 
 ARXIV_API = "https://export.arxiv.org/api/query"
@@ -62,25 +63,36 @@ def _normalize_arxiv_text(s: str) -> str:
 class ArxivClient:
     """Client for arXiv ATOM API."""
 
-    def __init__(self, pause_sec: float = 3.0, budget: TimeBudget | None = None):
+    def __init__(
+        self,
+        pause_sec: float = 3.0,
+        budget: TimeBudget | None = None,
+        lookup_log: LookupLog | None = None,
+    ):
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": "ref-audit/0.1 (citation checker tool)"
         })
         self.pause_sec = pause_sec
         self.budget = budget or NO_BUDGET
+        self.lookup_log = lookup_log or LookupLog()
 
     def _get_xml(self, params: dict, *, ignore_budget: bool = False) -> ET.Element | None:
         """Fetch arXiv API and parse XML response."""
         if self.budget.expired and not ignore_budget:
             return None
         try:
-            timeout = 10.0 if ignore_budget else self.budget.http_timeout(10.0)
-            r = self.session.get(ARXIV_API, params=params, timeout=timeout)
-            r.raise_for_status()
+            r = get(
+                self.session, ARXIV_API, self.budget, self.lookup_log,
+                "arxiv",
+                params=params, ignore_budget=ignore_budget,
+            )
             time.sleep(self.pause_sec)
             return ET.fromstring(r.text)
-        except (requests.RequestException, ET.ParseError):
+        except ET.ParseError as exc:
+            self.lookup_log.fail("arxiv", type(exc).__name__)
+            return None
+        except requests.RequestException:
             return None
 
     def _parse_entry(self, entry: ET.Element) -> ArxivMatch | None:

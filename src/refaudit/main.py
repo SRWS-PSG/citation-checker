@@ -1,6 +1,8 @@
 import argparse
+import json
 import os
 import pathlib
+import re
 import sys
 
 from . import __version__
@@ -38,29 +40,69 @@ def run(
     debug: bool = False,
     force_pdf: bool | None = None,
     show_clean: bool = False,
+    json_output: bool = False,
+    strict: bool = False,
+    keys: list[str] | None = None,
 ) -> int:
-    from .parser import split_references
+    from .parser import detect_bibtex, split_references
 
-    refs = split_references(text, force_pdf=force_pdf)
+    entries = None
+    skipped = []
+    if force_pdf is not True and (
+        detect_bibtex(text) or re.search(r"^\s*@[\w-]+\s*[{(]", text, re.M)
+    ):
+        from .bibtex_parser import load_bibtex_entries
 
+        entries, skipped = load_bibtex_entries(text)
+        for item in skipped:
+            print(f"Skipped {item.key} (@{item.entry_type}): {item.reason}", file=sys.stderr)
+        if keys:
+            requested = set(keys)
+            dropped = {item.key for item in skipped}
+            missing = requested - dropped - {entry.key for entry in entries}
+            for key in sorted(missing):
+                print(f"Missing BibTeX key: {key}", file=sys.stderr)
+            if missing or requested & dropped:
+                return 2
+            entries = [entry for entry in entries if entry.key in requested]
+            skipped = []
+        refs = [entry.text for entry in entries]
+    elif keys:
+        print(f"--key requires BibTeX input: {', '.join(keys)}", file=sys.stderr)
+        return 2
+    else:
+        refs = split_references(text, force_pdf=force_pdf)
+
+    skipped_error = strict and any(
+        item.entry_type not in {"online", "electronic", "www"} for item in skipped
+    )
     # --show-clean: 再構成した文献リストを stdout に出して終了（API照合なし）。
     if show_clean:
         body = "".join(f"{i}. {ref}\n" for i, ref in enumerate(refs, 1))
         write_stdout(body)
-        return 0
+        return int(skipped_error)
 
     from .crossref import CrossrefClient
-    from .report import make_markdown_bad_only, make_markdown_full
+    from .report import make_json_report, make_markdown_bad_only, make_markdown_full
 
     client = CrossrefClient(debug=debug, email=os.getenv("CONTACT_EMAIL"))
-    results = [client.check_one(line) for line in refs]
-    md = make_markdown_full(results) if show_all else make_markdown_bad_only(results)
+    if entries is not None:
+        results = [client.check_entry(entry) for entry in entries]
+    else:
+        results = [client.check_one(line) for line in refs]
+    if json_output:
+        encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+        escape = out_path is None and encoding != "utf8"
+        report = json.dumps(make_json_report(results, skipped), ensure_ascii=escape) + "\n"
+    else:
+        report = make_markdown_full(results) if show_all else make_markdown_bad_only(results)
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(md, encoding="utf-8")
+        out_path.write_text(report, encoding="utf-8")
     else:
-        write_stdout(md)
-    return 0
+        write_stdout(report)
+    unresolved = any(result.status not in {"found", "website"} for result in results)
+    return int(skipped_error or (strict and unresolved))
 
 
 def main() -> None:
@@ -77,7 +119,7 @@ def main() -> None:
         help="Path to a file containing references (one per line).", default=None,
     )
 
-    p.add_argument("--out", help="Path to Markdown report. If omitted, print to stdout.", default=None)
+    p.add_argument("--out", help="Path to report. If omitted, print to stdout.", default=None)
     p.add_argument("--all", action="store_true", help="Include all references (not just problems).")
     p.add_argument("--debug", action="store_true", help="Show Crossref candidates for unmatched refs.")
     p.add_argument(
@@ -98,7 +140,14 @@ def main() -> None:
              "Alternatively set CONTACT_EMAIL env var or .env file.",
         default=None,
     )
+    p.add_argument("--json", action="store_true", help="Write all results as JSON.")
+    p.add_argument("--strict", action="store_true", help="Exit 1 on unresolved or skipped items.")
+    p.add_argument("--key", nargs="+", action="extend", help="Select BibTeX citation keys.")
     args = p.parse_args()
+    if args.key and args.force_pdf:
+        p.error("--key cannot be combined with --pdf")
+    if args.json and args.show_clean:
+        p.error("--json cannot be combined with --show-clean")
 
     if args.email:
         os.environ["CONTACT_EMAIL"] = args.email
@@ -121,6 +170,9 @@ def main() -> None:
         debug=args.debug,
         force_pdf=args.force_pdf,
         show_clean=args.show_clean,
+        json_output=args.json,
+        strict=args.strict,
+        keys=args.key,
     ))
 
 
