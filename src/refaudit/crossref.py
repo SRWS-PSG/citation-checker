@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
 from threading import Lock
+import html
 import logging
 import time
 from typing import Literal
@@ -12,8 +13,10 @@ import urllib.parse
 import requests
 
 from .arxiv import ArxivClient, ArxivMatch
+from .transport import LookupLog, decode_json, get
 from .budget import NO_BUDGET, TimeBudget
-from .doi_resolver import DOIResolver
+from .bibtex_parser import BibEntry
+from .doi_resolver import DOIResolver, doi_source
 from .jalc import JALCClient
 from .nlm import NLMCatalogClient
 from .etiquette import build_user_agent
@@ -37,6 +40,8 @@ from .scoring import (
 
 logger = logging.getLogger(__name__)
 
+DOI_SOURCES = {"crossref", "datacite", "doi.org"}
+CANDIDATE_SOURCES = DOI_SOURCES | {"pubmed", "arxiv", "jalc"}
 API = "https://api.crossref.org/works"
 RETRACTION_TYPES = {"retraction", "withdrawal", "removal", "partial_retraction"}
 ALIAS_ENRICH_FLOOR = max(0.0, SUGGEST_THRESHOLD - 0.1)
@@ -50,7 +55,7 @@ class MatchResult:
     found: bool
     retracted: bool
     retraction_details: list[dict]
-    status: Literal["found", "likely_wrong", "not_found", "website"] = "not_found"
+    status: Literal["found", "likely_wrong", "not_found", "lookup_failed", "website"] = "not_found"
     method: str | None = None
     note: str | None = None
     candidates: list[dict] | None = None
@@ -68,6 +73,9 @@ class MatchResult:
     verification_status: Literal["complete", "partial"] = "complete"
     unchecked_sources: list[str] | None = None
     source_errors: dict[str, str] | None = None
+    citation_key: str | None = None
+    retraction_checked: bool = True
+    sources_checked: list[str] | None = None
 
 
 @dataclass
@@ -170,24 +178,31 @@ class CrossrefClient:
         self._doi_cache: dict[str, tuple[dict | None, str]] = {}
         self._retraction_cache: dict[str, tuple[bool, list[dict]]] = {}
         self._bibliographic_cache: dict[tuple[str, int], list[dict]] = {}
-        self._nlm = NLMCatalogClient(pause_sec=pause_sec, email=email, budget=self.budget)
-        self._resolver = DOIResolver(pause_sec=pause_sec, email=email, budget=self.budget)
-        self._pubmed = PubMedClient(pause_sec=pause_sec, email=email, budget=self.budget)
-        self._arxiv = ArxivClient(pause_sec=max(self.pause_sec, 3.0), budget=self.budget)
-        self._jalc = JALCClient(pause_sec=self.pause_sec, email=self.email, budget=self.budget)
+        self.lookup_log = LookupLog()
+        shared = {"budget": self.budget, "lookup_log": self.lookup_log}
+        self._nlm = NLMCatalogClient(pause_sec=pause_sec, email=email, **shared)
+        self._resolver = DOIResolver(pause_sec=pause_sec, email=email, **shared)
+        self._pubmed = PubMedClient(pause_sec=pause_sec, email=email, **shared)
+        self._arxiv = ArxivClient(pause_sec=max(pause_sec, 3.0), **shared)
+        self._jalc = JALCClient(pause_sec=pause_sec, email=email, **shared)
 
     def _source_exception(self, exc: Exception) -> str:
-        message = str(exc).strip()
-        return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+        return type(exc).__name__
 
     def _get(self, url: str, params: dict | None = None, *, source: str | None = None):
         if self.budget.expired:
+            if source == "crossref-updates":
+                self.lookup_log.fail(source, "budget")
             return None
+        lookup_source = "crossref-updates" if source == "crossref-updates" else "crossref"
         try:
-            response = self.session.get(url, params=params, timeout=self.budget.http_timeout(10.0))
-            response.raise_for_status()
+            response = get(
+                self.session, url, self.budget, self.lookup_log,
+                lookup_source,
+                params=params,
+            )
             time.sleep(self.pause_sec)
-            return response.json()
+            return decode_json(response, self.lookup_log, lookup_source)
         except requests.HTTPError as exc:
             resp = exc.response
             status = resp.status_code if resp is not None else "?"
@@ -199,7 +214,7 @@ class CrossrefClient:
                 self.budget.mark_source_error(source, f"HTTP {status}: {body[:140]}")
             return None
         except requests.RequestException as exc:
-            logger.info("Crossref request failed for %s: %s", url, exc)
+            logger.info("Crossref request failed for %s: %s", url, type(exc).__name__)
             return None
 
     def search_bibliographic(self, ref: str) -> dict | None:
@@ -210,6 +225,7 @@ class CrossrefClient:
         cache_key = (ref, rows)
         with self._lock:
             if cache_key in self._bibliographic_cache:
+                self.lookup_log.answer("crossref")
                 return self._bibliographic_cache[cache_key]
         params = {
             "query.bibliographic": ref,
@@ -248,6 +264,7 @@ class CrossrefClient:
             return False, []
         with self._lock:
             if doi in self._retraction_cache:
+                self.lookup_log.answer("crossref-updates")
                 return self._retraction_cache[doi]
         notices = self.find_updates_for(doi)
         hits: list[dict] = []
@@ -271,8 +288,9 @@ class CrossrefClient:
                     }
                 )
         result = (bool(hits), hits)
-        with self._lock:
-            self._retraction_cache[doi] = result
+        if self.lookup_log.can_cache("crossref-updates"):
+            with self._lock:
+                self._retraction_cache[doi] = result
         return result
 
     def _doi_metadata_to_work(self, doi_meta) -> dict:
@@ -296,7 +314,9 @@ class CrossrefClient:
     def _resolve_doi_work(self, doi: str) -> tuple[dict | None, str]:
         with self._lock:
             if doi in self._doi_cache:
-                return self._doi_cache[doi]
+                cached = self._doi_cache[doi]
+                self.lookup_log.answer(doi_source(cached[1]))
+                return cached
 
         ra = self._resolver.detect_ra(doi)
         if ra == "Crossref":
@@ -318,8 +338,11 @@ class CrossrefClient:
                 doi_meta = self._resolver.resolve_via_content_negotiation(doi)
                 result = ((self._doi_metadata_to_work(doi_meta) if doi_meta else None), "doi-content-negotiation")
 
-        with self._lock:
-            self._doi_cache[doi] = result
+        source = doi_source(result[1])
+        blockers = None if result[0] else DOI_SOURCES
+        if not self.budget.expired and self.lookup_log.can_cache(source, blockers):
+            with self._lock:
+                self._doi_cache[doi] = result
         return result
 
     def _work_to_record(
@@ -331,11 +354,11 @@ class CrossrefClient:
         resolve_aliases: bool = True,
     ) -> ReferenceRecord:
         page = work.get("page")
-        venue = (work.get("container-title") or [None])[0]
+        venue = html.unescape((work.get("container-title") or [""])[0] or "") or None
         issns = work.get("ISSN") or []
         venue_aliases = self._nlm.journal_aliases(title=venue, issns=issns) if resolve_aliases else []
         return ReferenceRecord(
-            title=(work.get("title") or [None])[0],
+            title=html.unescape((work.get("title") or [""])[0] or "") or None,
             authors=_extract_crossref_authors(work),
             year=_published_year(work),
             venue=venue,
@@ -776,12 +799,69 @@ class CrossrefClient:
         return self._sort_candidates(evaluated)
 
     def check_one(self, input_text: str) -> MatchResult:
-        input_record = parse_reference_metadata(input_text)
-        input_doi = extract_doi(input_text)
-        input_arxiv_id = extract_arxiv_id(input_text)
-        title_guess = input_record.title or extract_title_candidate(input_text)
+        record = parse_reference_metadata(input_text)
+        return self._check(
+            input_text, record, extract_doi(input_text), extract_arxiv_id(input_text),
+            record.title or extract_title_candidate(input_text), is_website_reference(input_text),
+        )
 
-        if is_website_reference(input_text):
+    def check_entry(self, entry: BibEntry) -> MatchResult:
+        """Match the supplied fields without parsing the display line."""
+        record = entry.record
+        website = not (record.doi or entry.arxiv_id or record.venue) and is_website_reference(
+            entry.text
+        )
+        result = self._check(
+            entry.text, record, record.doi, entry.arxiv_id, record.title, website,
+        )
+        result.citation_key = entry.key
+        return result
+
+    def _check(
+        self,
+        input_text: str,
+        input_record: ReferenceRecord,
+        input_doi: str | None,
+        input_arxiv_id: str | None,
+        title_guess: str | None,
+        website: bool,
+    ) -> MatchResult:
+        self.lookup_log.reset()
+        result = self._match(
+            input_text, input_record, input_doi, input_arxiv_id, title_guess, website,
+        )
+        failures = self.lookup_log.failed
+        result.sources_checked = sorted(self.lookup_log.answered - failures.keys() - {"nlm-catalog"})
+        result.retraction_checked = bool(
+            result.doi and result.status in {"found", "likely_wrong"}
+            and "crossref-updates" not in failures
+        )
+        relevant = {"crossref-updates"}
+        if result.status == "not_found":
+            relevant = DOI_SOURCES if input_doi else CANDIDATE_SOURCES
+            if relevant.intersection(failures):
+                result.status = "lookup_failed"
+                result.note = "lookup_failed"
+        elif result.status == "likely_wrong":
+            relevant.add("nlm-catalog")
+            if not input_doi:
+                relevant.update(CANDIDATE_SOURCES)
+        errors = {key: failures[key] for key in sorted(relevant.intersection(failures))}
+        if errors:
+            result.verification_status = "partial"
+            result.source_errors = {**(result.source_errors or {}), **errors}
+        return result
+
+    def _match(
+        self,
+        input_text: str,
+        input_record: ReferenceRecord,
+        input_doi: str | None,
+        input_arxiv_id: str | None,
+        title_guess: str | None,
+        website: bool,
+    ) -> MatchResult:
+        if website:
             return MatchResult(
                 input_text=input_text,
                 doi=None,

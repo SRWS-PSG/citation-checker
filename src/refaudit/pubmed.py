@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import re
 
 import requests
+from .transport import LookupLog, decode_json, get
 from .budget import NO_BUDGET, TimeBudget
 from .etiquette import build_user_agent, resolve_contact_email
 
@@ -29,12 +30,19 @@ class PubMedMatch:
 
 
 class PubMedClient:
-    def __init__(self, pause_sec: float = 0.2, email: str | None = None, budget: TimeBudget | None = None):
+    def __init__(
+        self,
+        pause_sec: float = 0.2,
+        email: str | None = None,
+        budget: TimeBudget | None = None,
+        lookup_log: LookupLog | None = None,
+    ):
         self.session = requests.Session()
         self.email = resolve_contact_email(email)
         self.session.headers.update({"User-Agent": build_user_agent(self.email)})
         self.pause_sec = pause_sec
         self.budget = budget or NO_BUDGET
+        self.lookup_log = lookup_log or LookupLog()
 
     def _get_json(self, url: str, params: dict) -> dict | None:
         if self.budget.expired:
@@ -42,10 +50,13 @@ class PubMedClient:
         # E-utilities etiquette
         params = {**params, "tool": "ref-audit", "email": self.email}
         try:
-            r = self.session.get(url, params=params, timeout=self.budget.http_timeout(10.0))
-            r.raise_for_status()
+            r = get(
+                self.session, url, self.budget, self.lookup_log,
+                "pubmed",
+                params=params,
+            )
             time.sleep(self.pause_sec)
-            return r.json()
+            return decode_json(r, self.lookup_log, "pubmed")
         except requests.RequestException:
             return None
 
@@ -54,8 +65,11 @@ class PubMedClient:
             return None
         params = {**params, "tool": "ref-audit", "email": self.email}
         try:
-            r = self.session.get(url, params=params, timeout=self.budget.http_timeout(10.0))
-            r.raise_for_status()
+            r = get(
+                self.session, url, self.budget, self.lookup_log,
+                "pubmed",
+                params=params,
+            )
             time.sleep(self.pause_sec)
             return r.text
         except requests.RequestException:
@@ -227,7 +241,7 @@ class PubMedClient:
                 "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
                 {"db": "pubmed", "retmode": "xml", "id": pm.pmid},
             )
-            if not xml:
+            if xml is None:
                 continue
             try:
                 root = ET.fromstring(xml)
@@ -235,6 +249,6 @@ class PubMedClient:
                     if aid.get("IdType", "").lower() == "doi":
                         results[i].doi = (aid.text or "").strip()
                         break
-            except ET.ParseError:
-                pass
+            except ET.ParseError as exc:
+                self.lookup_log.fail("pubmed", type(exc).__name__)
         return results

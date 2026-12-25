@@ -62,6 +62,7 @@ python -m refaudit --input-file input/references.txt
 - `found`: 十分な一致があり、通常の照合結果として採用された
 - `likely_wrong`: 近い候補は見つかったが、タイトル・著者・掲載誌・ページなどにズレがあり、誤引用の可能性が高い
 - `not_found`: 候補が見つからない、または DOI を解決できない
+- `lookup_failed`: 通信エラーなどで照合できなかった。文献が存在しないとは判断できないため、時間をおいて再照合してください。
 - `website`: ウェブサイト/ソフトウェア参照と判定され、学術DB検索を行わない
 
 `likely_wrong` はこのブランチで強化した中心機能です。単なる `no_match` ではなく、**最有力候補、DOI、項目ごとの差分、修正候補**を返します。
@@ -74,8 +75,11 @@ python -m refaudit --input-file input/references.txt
 |---|---|
 | `--input-file PATH` | 参考文献ファイル。プレーンテキストまたは BibTeX を自動判別 |
 | `--text TEXT` | インライン参考文献テキスト |
-| `--out PATH` | Markdown レポート出力先。省略時は stdout |
+| `--out PATH` | Markdown または JSON の出力先。省略時は stdout |
 | `--all` | 正常な書誌も含めた全件レポートを出力 |
+| `--key KEY [KEY ...]` | BibTeX の引用キーを完全一致で指定。複数回指定可。`--pdf` と併用不可 |
+| `--json` | `--all` の有無にかかわらず照合した全件を JSON で出力。`--show-clean` と併用不可 |
+| `--strict` | 照合結果や読み飛ばした書誌に応じて終了コードを変更 |
 | `--debug` | 候補不採用時の候補情報を多めに出す |
 | `--email EMAIL` | Crossref / PubMed 向けの連絡先メールアドレス |
 | `--pdf` / `--no-pdf` | 行番号付きPDFテキストのクリーニングを強制適用 / 自動検出を無効化 |
@@ -99,8 +103,30 @@ python -m refaudit --input-file input/references.txt
 ### BibTeX
 
 - `@article`、`@book`、`@inproceedings` など主要エントリを自動検出
-- `author`、`title`、`year`、`doi`、`eprint` を使って照合
-- 特別なフラグは不要
+- CLI では `author`、`title`、`year`（または `date`）、掲載先（`journal`、`journaltitle`、`booktitle` の順）を直接照合
+- 巻号・ページには `volume`、`number`（または `issue`）、`pages`、記事番号には `eid`、`article-number`、範囲でない `pages` の順で使用
+- DOI は `doi` または doi.org / dx.doi.org の `url` から取得。arXiv は `archiveprefix` または `eprinttype` が arXiv の場合に `eprint` を使用
+
+#### .bib ファイルの照合
+
+```bash
+# 1件だけ照合
+citeguard --input-file references.bib --key smela2023
+# ファイル全体を照合
+citeguard --input-file references.bib --all
+# 全件の結果を JSON に保存し、終了コードで問題を検出
+citeguard --input-file references.bib --json --strict --out report.json
+```
+
+同じキーの書誌はファイル順にすべて照合します。読み飛ばした書誌のキー・種類・理由は標準エラーに出力します。
+
+- 終了コード `0` は通常終了です。`--strict` を付けない場合、照合結果にかかわらずレポート出力後に `0` を返します。
+- `--strict` では `found`・`website` 以外の結果、または読み飛ばした書誌（`@online`・`@electronic`・`@www` を除く）があると、出力後に `1` を返します。
+- オプションの組み合わせが不正な場合や、`--key` の入力が BibTeX でない、指定キーがない、指定した書誌を読み込めない場合は、照合前に `2` を返します。
+
+`found` は同じ文献と判断できたという意味で、巻号・ページなど一部の項目が違っていても `found` になることがあります。項目ごとの差は JSON の `field_diffs` の `state`（`mismatch` など）を確認してください。
+
+撤回された文献でも `found` なら `--strict` でエラーになりません。撤回の有無は JSON の各結果の `retracted` を確認してください。`null` は DOI がない場合や通信失敗などで撤回の有無を確認していないことを示します。
 
 ### 行番号付きPDFテキスト
 
@@ -117,10 +143,6 @@ python -m refaudit --input-file input/references.txt
 citeguard --input-file manuscript_refs.txt --show-clean
 # 問題なければそのまま照合
 citeguard --input-file manuscript_refs.txt --out outputs/report.md
-```
-
-```bash
-citeguard --input-file references.bib
 ```
 
 ## 検索と判定の流れ

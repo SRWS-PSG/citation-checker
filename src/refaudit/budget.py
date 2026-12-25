@@ -42,7 +42,7 @@ class TimeBudget:
             source_errors = dict(self.source_errors)
         return {
             "elapsed_sec": round(self.elapsed, 2),
-            "budget_sec": self._total,
+            "budget_sec": None if self._total == float("inf") else self._total,
             "skipped": skipped,
             "source_errors": source_errors,
         }
@@ -58,4 +58,4 @@ class TimeBudget:
 
 
 # Sentinel: no budget constraint (CLI usage).
-NO_BUDGET = TimeBudget(total_seconds=600.0)
+NO_BUDGET = TimeBudget(total_seconds=float("inf"))

@@ -5,6 +5,7 @@ import time
 
 import requests
 
+from .transport import LookupLog, decode_json, get
 from .budget import NO_BUDGET, TimeBudget
 from .etiquette import build_user_agent
 from .parser import contains_japanese_text
@@ -18,20 +19,30 @@ def _normalize_title_query(title: str) -> str:
 
 
 class JALCClient:
-    def __init__(self, pause_sec: float = 0.2, email: str | None = None, budget: TimeBudget | None = None):
+    def __init__(
+        self,
+        pause_sec: float = 0.2,
+        email: str | None = None,
+        budget: TimeBudget | None = None,
+        lookup_log: LookupLog | None = None,
+    ):
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": build_user_agent(email)})
         self.pause_sec = pause_sec
         self.budget = budget or NO_BUDGET
+        self.lookup_log = lookup_log or LookupLog()
 
     def _get(self, params: dict[str, str | int]) -> dict | None:
         if self.budget.expired:
             return None
         try:
-            response = self.session.get(API, params=params, timeout=self.budget.http_timeout(10.0))
-            response.raise_for_status()
+            response = get(
+                self.session, API, self.budget, self.lookup_log,
+                "jalc",
+                params=params,
+            )
             time.sleep(self.pause_sec)
-            return response.json()
+            return decode_json(response, self.lookup_log, "jalc")
         except requests.RequestException:
             return None
 

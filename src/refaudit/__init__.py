@@ -6,6 +6,7 @@ __all__ = [
     "doi_resolver",
     "etiquette",
     "jalc",
+    "latex",
     "main",
     "nlm",
     "parser",
@@ -13,6 +14,7 @@ __all__ = [
     "pubmed",
     "report",
     "scoring",
+    "transport",
     "web",
 ]
 

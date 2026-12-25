@@ -224,6 +224,9 @@ function classify(result) {
   if (result.status === "website") {
     return { kind: "website", label: "ウェブサイト" };
   }
+  if (result.status === "lookup_failed") {
+    return { kind: "partial", label: "照合できなかった（通信）" };
+  }
   if (result.status === "not_found") {
     return { kind: "not-found", label: "未発見" };
   }

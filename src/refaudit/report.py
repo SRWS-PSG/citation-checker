@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Iterable
 
+from . import __version__
+from .bibtex_parser import SkippedEntry
 from .crossref import MatchResult
 
 
@@ -86,11 +88,26 @@ def _verification_lines(result: MatchResult) -> list[str]:
     return lines
 
 
+def _input_lines(result: MatchResult) -> list[str]:
+    lines = [f"- 引用キー: `{result.citation_key}`"] if result.citation_key else []
+    return [*lines, f"- 入力: `{result.input_text}`"]
+
+
+def _section_lookup_failed(result: MatchResult) -> list[str]:
+    lines = ["## 📡 照合できなかった（通信）", "", *_input_lines(result)]
+    if result.doi:
+        lines.append(f"- DOI: `{result.doi}`")
+    for source, reason in (result.source_errors or {}).items():
+        lines.append(f"- `{source}`: {reason}")
+    lines.extend(["- 文献が存在しないことを示す結果ではありません。時間をおいて再照合してください。", ""])
+    return lines
+
+
 def _section_year_warning(result: MatchResult) -> list[str]:
     lines = [
         "## △ 出版年注意",
         "",
-        f"- 入力: `{result.input_text}`",
+        *_input_lines(result),
     ]
     if result.title:
         lines.append(f"- マッチ: **{result.title}**")
@@ -110,7 +127,7 @@ def _section_not_found(result: MatchResult) -> list[str]:
     lines = [
         "## ❌ 未発見",
         "",
-        f"- 入力: `{result.input_text}`",
+        *_input_lines(result),
         f"- 理由: {result.note or '候補なし'}",
         "",
     ]
@@ -130,7 +147,7 @@ def _section_likely_wrong(result: MatchResult) -> list[str]:
     lines = [
         "## ⚠️ Likely Wrong Citation",
         "",
-        f"- 入力: `{result.input_text}`",
+        *_input_lines(result),
     ]
     if result.title:
         lines.append(f"- 最有力候補: **{result.title}**")
@@ -151,7 +168,7 @@ def _section_retracted(result: MatchResult) -> list[str]:
     lines = [
         "## 🚩 撤回・撤回相当（Crossref 更新通知）",
         "",
-        f"- 入力: `{result.input_text}`",
+        *_input_lines(result),
         f"- マッチ: **{result.title or '(no title)'}**",
         f"- DOI: `{result.doi}`",
         "",
@@ -172,7 +189,7 @@ def _section_retracted(result: MatchResult) -> list[str]:
 def _section_website(result: MatchResult) -> list[str]:
     return [
         "### 🌐 ウェブサイト参照",
-        f"- 入力: `{result.input_text}`",
+        *_input_lines(result),
         "- 説明: ソフトウェア/ウェブサイト参照のため学術DB検索はスキップしました。",
         "",
     ]
@@ -182,7 +199,7 @@ def _section_partial(result: MatchResult) -> list[str]:
     lines = [
         "## ⏱ 検証未完了",
         "",
-        f"- 入力: `{result.input_text}`",
+        *_input_lines(result),
     ]
     if result.title:
         lines.append(f"- 現時点のマッチ: **{result.title}**")
@@ -199,7 +216,7 @@ def make_markdown_bad_only(results: Iterable[MatchResult]) -> str:
     bad = [
         result
         for result in results
-        if result.status in {"likely_wrong", "not_found"}
+        if result.status in {"likely_wrong", "not_found", "lookup_failed"}
         or result.retracted
         or result.note == "year_warning"
         or result.verification_status == "partial"
@@ -215,7 +232,9 @@ def make_markdown_bad_only(results: Iterable[MatchResult]) -> str:
         return "\n".join(lines)
 
     for result in bad:
-        if result.retracted:
+        if result.status == "lookup_failed":
+            lines += _section_lookup_failed(result)
+        elif result.retracted:
             lines += _section_retracted(result)
         elif result.verification_status == "partial" and result.status == "found":
             lines += _section_partial(result)
@@ -233,7 +252,7 @@ def make_markdown_full(results: Iterable[MatchResult]) -> str:
     bad = [
         result
         for result in results
-        if result.status in {"likely_wrong", "not_found"}
+        if result.status in {"likely_wrong", "not_found", "lookup_failed"}
         or result.retracted
         or result.note == "year_warning"
         or result.verification_status == "partial"
@@ -259,7 +278,9 @@ def make_markdown_full(results: Iterable[MatchResult]) -> str:
         lines.append("_問題のある書誌は見つかりませんでした。_")
     else:
         for result in bad:
-            if result.retracted:
+            if result.status == "lookup_failed":
+                lines += _section_lookup_failed(result)
+            elif result.retracted:
                 lines += _section_retracted(result)
             elif result.verification_status == "partial" and result.status == "found":
                 lines += _section_partial(result)
@@ -277,7 +298,7 @@ def make_markdown_full(results: Iterable[MatchResult]) -> str:
         for result in ok:
             lines += [
                 "### ✅ 正常",
-                f"- 入力: `{result.input_text}`",
+                *_input_lines(result),
                 f"- マッチ: **{result.title or '(no title)'}**",
             ]
             if result.doi:
@@ -291,3 +312,44 @@ def make_markdown_full(results: Iterable[MatchResult]) -> str:
         for result in websites:
             lines += _section_website(result)
     return "\n".join(lines)
+
+
+def make_json_report(results: list[MatchResult], skipped: list[SkippedEntry]) -> dict:
+    """Build the versioned CLI payload, including successful matches."""
+    statuses = ("found", "likely_wrong", "not_found", "lookup_failed", "website")
+    return {
+        "schema_version": 1,
+        "tool": "citeguard",
+        "version": __version__,
+        "summary": {
+            "total": len(results),
+            **{name: sum(r.status == name for r in results) for name in statuses},
+            "retracted": sum(r.retraction_checked and r.retracted for r in results),
+            "skipped": len(skipped),
+        },
+        "results": [
+            {
+                "index": index,
+                "citation_key": r.citation_key,
+                "input_text": r.input_text,
+                "status": r.status,
+                "note": r.note,
+                "doi": r.doi,
+                "title": r.title,
+                "method": r.method,
+                "retracted": r.retracted if r.retraction_checked else None,
+                "retraction_details": r.retraction_details,
+                "field_diffs": _field_diffs(r) or {},
+                "sources_checked": r.sources_checked or [],
+                "verification_status": r.verification_status,
+                "source_errors": r.source_errors or {},
+                "unchecked_sources": r.unchecked_sources or [],
+                "candidates": r.candidates or [],
+            }
+            for index, r in enumerate(results, 1)
+        ],
+        "skipped_entries": [
+            {"citation_key": e.key, "entry_type": e.entry_type, "reason": e.reason}
+            for e in skipped
+        ],
+    }
