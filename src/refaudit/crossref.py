@@ -831,7 +831,9 @@ class CrossrefClient:
             input_text, input_record, input_doi, input_arxiv_id, title_guess, website,
         )
         failures = self.lookup_log.failed
-        result.sources_checked = sorted(self.lookup_log.answered - failures.keys() - {"nlm-catalog"})
+        result.sources_checked = sorted(
+            self.lookup_log.answered - failures.keys() - {"nlm-catalog", "doi-ra"}
+        )
         result.retraction_checked = bool(
             result.doi and result.status in {"found", "likely_wrong"}
             and "crossref-updates" not in failures

@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 
 from . import __version__
@@ -47,7 +48,9 @@ def run(
 
     entries = None
     skipped = []
-    if force_pdf is not True and detect_bibtex(text):
+    if force_pdf is not True and (
+        detect_bibtex(text) or re.search(r"^\s*@[\w-]+\s*[{(]", text, re.M)
+    ):
         from .bibtex_parser import load_bibtex_entries
 
         entries, skipped = load_bibtex_entries(text)

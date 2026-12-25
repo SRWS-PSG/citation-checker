@@ -124,7 +124,7 @@ citeguard --input-file references.bib --json --strict --out report.json
 - `--strict` では `found`・`website` 以外の結果、または読み飛ばした書誌（`@online`・`@electronic`・`@www` を除く）があると、出力後に `1` を返します。
 - オプションの組み合わせが不正な場合や、`--key` の入力が BibTeX でない、指定キーがない、指定した書誌を読み込めない場合は、照合前に `2` を返します。
 
-`found` は同じ文献と判断できたという意味で、巻号・ページなど一部の項目が違っていても `found` になることがあります。項目ごとの差は JSON の `field_diffs` の `state`（`mismatch` など）を確認してください。
+`found` は同じ文献と判断できたという意味で、巻号・ページなど一部の項目が違っていても `found` になることがあります。項目ごとの差は JSON の `field_diffs` の `state`（`mismatch` など）を確認してください。ページだけが違う場合でも `state` が `ok` になることがあるため、巻・号・ページのうち一致しない項目を `pages.conflicts` に列挙します。
 
 撤回された文献でも `found` なら `--strict` でエラーになりません。撤回の有無は JSON の各結果の `retracted` を確認してください。`null` は DOI がない場合や通信失敗などで撤回の有無を確認していないことを示します。
 

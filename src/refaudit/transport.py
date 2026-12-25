@@ -73,7 +73,7 @@ def get(
     while True:
         wait = 2 ** (attempt - 1)
         try:
-            timeout = 10.0 if ignore_budget else budget.http_timeout()
+            timeout = 10.0 if ignore_budget and attempt == 1 else budget.http_timeout()
             response = session.get(url, timeout=timeout, **kwargs)
         except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
             if attempt >= 2 or wait > budget.remaining - 1:
@@ -88,7 +88,9 @@ def get(
             if transient:
                 wait = max(wait, _retry_after(response.headers.get("Retry-After")))
             if not transient or attempt >= 5 or wait > 60 or wait > budget.remaining - 1:
-                if 200 <= status < 300 or status in {400, 404, 406, 410}:
+                if 200 <= status < 300 or (
+                    source != "crossref-updates" and status in {400, 404, 406, 410}
+                ):
                     log.answer(source)
                 else:
                     log.fail(source, f"HTTP {status}")

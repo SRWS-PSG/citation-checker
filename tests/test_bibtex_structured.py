@@ -7,7 +7,7 @@ from refaudit.bibtex_parser import entry_to_citation_text, load_bibtex_entries
 from refaudit.crossref import CrossrefClient
 from refaudit.latex import latex_to_text
 from refaudit.main import run
-from refaudit.scoring import normalize_author_name
+from refaudit.scoring import ReferenceRecord, normalize_author_name, score_candidate
 
 SMELA = r"""@article{smela2023,
   title = {Systematic literature reviews over the years},
@@ -171,3 +171,77 @@ def test_range_is_not_article_number(dash):
     assert record.venue == "Proceedings"
     explicit = bib[:-1] + ", article-number={e99}}"
     assert load_bibtex_entries(explicit)[0][0].record.article_number == "e99"
+
+
+@pytest.mark.parametrize(("left", "right", "conflict"), [
+    ("100-110", "200-210", True),
+    ("123-30", "123-130", False),
+    ("2055–7", "2055--2057", False),
+    ("123-30", "123-131", True),
+    ("S1—S4", "s1-s4", False),
+    ("123-130", "123", False),
+    ("123", "124-130", True),
+])
+def test_page_conflicts(left, right, conflict):
+    ref = ReferenceRecord(volume="3", issue="2", page=left)
+    candidate = ReferenceRecord(volume="3", issue="2", page=right)
+    diffs = score_candidate(ref, candidate).field_diffs
+    assert diffs["pages"]["state"] == "ok"
+    expected = [{"field": "page", "input_value": left, "candidate_value": right}]
+    assert diffs["pages"]["conflicts"] == (expected if conflict else [])
+    assert all("conflicts" not in diff for key, diff in diffs.items() if key != "pages")
+
+
+def test_volume_issue_and_article_conflicts():
+    ref = ReferenceRecord(volume="3", issue="2", page="e10")
+    candidate = ReferenceRecord(volume="4", issue="1", article_number="E11")
+    assert score_candidate(ref, candidate).field_diffs["pages"]["conflicts"] == [
+        {"field": "volume", "input_value": "3", "candidate_value": "4"},
+        {"field": "issue", "input_value": "2", "candidate_value": "1"},
+        {"field": "page", "input_value": "e10", "candidate_value": "E11"},
+    ]
+    candidate = ReferenceRecord(volume="(3)", article_number="E10")
+    assert score_candidate(ref, candidate).field_diffs["pages"]["conflicts"] == []
+
+
+def test_top_level_headers():
+    entries, skipped = load_bibtex_entries("""outside user@example (contact)
+@article{ok, title={Title}, note={See
+@online{nested, title={Ignored}}
+}}
+@online(a, note={)}) @online{b, title={Site}}
+@article{missingcomma}
+@article{}
+@article{broken, title={Unclosed}
+@online{next, title={Site}}
+""")
+    assert [entry.key for entry in entries] == ["ok"]
+    assert [(s.key, s.reason) for s in skipped] == [
+        ("a", "unsupported_type"), ("b", "unsupported_type"),
+        ("missingcomma", "malformed"), ("", "malformed"),
+        ("broken", "malformed"), ("next", "unsupported_type"),
+    ]
+
+
+@pytest.mark.parametrize(("field", "value", "expected"), [
+    ("url", "https://doi.org/10.1234/x?utm_source=a#b", "10.1234/x"),
+    ("doi", "https://doi.org/10.1234/x%23y%3Fz?a#b", "10.1234/x#y?z"),
+    ("doi", "10.1234/x%23y?a#b", "10.1234/x%23y?a#b"),
+    ("doi", "10.1234/x.", "10.1234/x"),
+    ("doi", "10.1234/x(y)).", "10.1234/x(y)"),
+])
+def test_doi_url_path(field, value, expected):
+    bib = "@misc{k, title={Example}, " + field + "={" + value + "}}"
+    (entry,), _ = load_bibtex_entries(bib)
+    assert entry.record.doi == expected
+    assert entry.text.endswith("DOI: " + expected)
+
+
+def test_undefined_macros():
+    entries, skipped = load_bibtex_entries("""@article{a, title={First}, month=sept}
+@article{b, title={Second}, journal=undefinedname}
+@article{c, title={Third}}
+""")
+    assert not skipped
+    assert [entry.key for entry in entries] == ["a", "b", "c"]
+    assert entries[1].record.venue == "undefinedname"

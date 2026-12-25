@@ -167,7 +167,7 @@ def unreadable():
     ("pubmed", lambda c: c._pubmed._get_json("url", {})),
     ("jalc", lambda c: c._jalc._get({})),
     ("nlm-catalog", lambda c: c._nlm._get_json("url", {})),
-    ("doi.org", lambda c: c._resolver.detect_ra("10.1234/test")),
+    ("doi-ra", lambda c: c._resolver.detect_ra("10.1234/test")),
     ("datacite", lambda c: c._resolver.resolve_via_datacite("10.1234/test")),
     ("arxiv", lambda c: c._arxiv._get_xml({})),
 ])
@@ -358,3 +358,47 @@ def test_no_doi_and_html_title(monkeypatch, waits):
     result = CrossrefClient().check_entry(load_bibtex_entries(bib)[0][0])
     assert result.status == "found" and result.title == "Clouds & rain"
     assert not result.retraction_checked and result.verification_status == "complete"
+
+
+@pytest.mark.parametrize("code", [302, 400, 404, 406, 410])
+def test_rejected_updates(monkeypatch, waits, code):
+    client = CrossrefClient()
+    monkeypatch.setattr(client, "_resolve_doi_work", lambda doi: (WORK, "doi-crossref"))
+    monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: response(code))
+    result = client.check_entry(load_bibtex_entries(BIB)[0][0])
+    assert result.source_errors == {"crossref-updates": f"HTTP {code}"}
+    assert make_json_report([result], [])["results"][0]["retracted"] is None
+    assert WORK["DOI"] not in client._retraction_cache
+
+
+@pytest.mark.parametrize("code", [200, 404])
+def test_content_negotiation_after_ra_failure(monkeypatch, waits, code):
+    def fake(self, url, **kwargs):
+        if "doiRA" in url:
+            return response(503)
+        if "/works/" in url:
+            return response(404)
+        if "doi.org" in url:
+            return response(code, {**WORK, "title": "Cloud patterns", "container-title": "Weather"})
+        return response(200, {"message": {"items": []}})
+
+    monkeypatch.setattr(requests.Session, "get", fake)
+    client = CrossrefClient()
+    result = client.check_entry(load_bibtex_entries(BIB)[0][0])
+    assert client.lookup_log.failed == {"doi-ra": "HTTP 503"}
+    assert result.status == ("found" if code == 200 else "not_found")
+    assert "doi.org" in result.sources_checked and not result.source_errors
+
+
+def test_arxiv_retry_timeout(monkeypatch, waits):
+    timeouts = []
+    replies = iter([response(503), response(404)])
+
+    def fake(self, url, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return next(replies)
+
+    monkeypatch.setattr(requests.Session, "get", fake)
+    client = ArxivClient(budget=TimeBudget(5))
+    assert client.lookup_by_id("2307.06464") is None
+    assert len(timeouts) == 2 and timeouts[0] == 10 and 0 < timeouts[1] <= 4

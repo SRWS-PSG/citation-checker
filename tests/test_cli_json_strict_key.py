@@ -150,3 +150,19 @@ def test_key_on_found_warnings(variant):
         result.retracted = True
     for report in (make_markdown_bad_only, make_markdown_full):
         assert "- 引用キー: `warn`\n- 入力: `文献`" in report([result])
+
+
+def test_parenthesized_entry(capsys):
+    assert run("@article(key, title={First})", None, show_clean=True, keys=["key"]) == 0
+    assert capsys.readouterr().out == "1. First\n"
+
+
+def test_online_only(capsys):
+    assert run("@online{web, title={Website}}", None, json_output=True) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["results"] == []
+    assert payload["skipped_entries"] == [
+        {"citation_key": "web", "entry_type": "online", "reason": "unsupported_type"}
+    ]
+    assert "Skipped web (@online): unsupported_type" in captured.err

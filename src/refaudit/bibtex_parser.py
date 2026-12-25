@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
+from urllib.parse import unquote, urlsplit
 
 import bibtexparser
-from bibtexparser.bibdatabase import STANDARD_TYPES
+from bibtexparser.bibdatabase import STANDARD_TYPES, UndefinedString
 
 from .latex import latex_to_text
 from .parser import DOI_REGEX, contains_japanese_text, extract_arxiv_id
@@ -32,7 +34,18 @@ class SkippedEntry:
 
 def parse_bibtex(text: str) -> list[dict]:
     """Parse BibTeX text into a list of entry dicts."""
-    return bibtexparser.loads(text).entries
+    defined = set()
+    while True:
+        try:
+            return bibtexparser.loads(text).entries
+        except UndefinedString as exc:
+            if not isinstance(exc, KeyError) or not exc.args:
+                raise
+            name = exc.args[0]
+            if not isinstance(name, str) or not name or name != name.lower() or name in defined:
+                raise
+            defined.add(name)
+            text = f'@string{{{name} = "{name}"}}\n{text}'
 
 
 def _grouped(raw: str) -> bool:
@@ -92,7 +105,9 @@ def _families(author: str) -> list[str]:
 def _doi(entry: dict) -> str | None:
     for field in ("doi", "url"):
         value = re.sub("[{}]", "", entry.get(field, "")).replace(r"\_", "_").strip()
-        if field == "url" and not re.match(r"https?://(?:dx\.)?doi\.org/", value, re.I):
+        if re.match(r"https?://(?:dx\.)?doi\.org/", value, re.I):
+            value = unquote(urlsplit(value).path)
+        elif field == "url":
             continue
         if match := DOI_REGEX.search(value):
             doi = match[1].rstrip(".,;")
@@ -150,6 +165,36 @@ def load_bibtex_references(text: str) -> list[str]:
     return [line for entry in parse_bibtex(text) if (line := entry_to_citation_text(entry))]
 
 
+def _entry_headers(text: str) -> Iterator[tuple[str, str, bool]]:
+    header = re.compile(r"(?<!\w)@([\w-]+)\s*([{(])")
+    restart = re.compile(r"^[ \t]*(?=@[\w-]+\s*[{(])", re.M)
+    citation_key = re.compile(r"\s*([^,\s{}()=]*)")
+    delimiters = re.compile(r"\\.|[{})]")
+    pos = 0
+    while match := header.search(text, pos):
+        start = match.end()
+        key = citation_key.match(text, start)[1]
+        depth = int(match[2] == "{")
+        for token in delimiters.finditer(text, start):
+            if token[0] == "{":
+                depth += 1
+            elif token[0] == "}" and depth:
+                depth -= 1
+                if not depth and match[2] == "{":
+                    break
+            elif token[0] == ")" and not depth:
+                break
+        else:
+            yield match[1].lower(), key, False
+            following = restart.search(text, start)
+            if not following:
+                return
+            pos = following.end()
+            continue
+        yield match[1].lower(), key, True
+        pos = token.end()
+
+
 def load_bibtex_entries(text: str) -> tuple[list[BibEntry], list[SkippedEntry]]:
     """Account for dropped headers, including duplicate citation keys."""
     entries = []
@@ -166,11 +211,12 @@ def load_bibtex_entries(text: str) -> tuple[list[BibEntry], list[SkippedEntry]]:
             empty[key, kind] += 1
 
     skipped = []
-    for kind, key in re.findall(r"^\s*@([\w-]+)\s*[{(]\s*([^,\s]+)\s*,", text, re.M):
-        kind = kind.lower()
+    for kind, key, closed in _entry_headers(text):
         if kind in {"comment", "string", "preamble"}:
             continue
-        if parsed[key, kind]:
+        if not closed:
+            skipped.append(SkippedEntry(key, kind, "malformed"))
+        elif parsed[key, kind]:
             parsed[key, kind] -= 1
         else:
             if empty[key, kind]:

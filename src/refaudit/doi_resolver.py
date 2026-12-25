@@ -31,6 +31,8 @@ JALC_API = "https://api.japanlinkcenter.org/dois"
 
 
 def doi_source(method: str | None) -> str:
+    if method == "doi-ra":
+        return "doi-ra"
     return {"doi-crossref": "crossref", "doi-datacite": "datacite"}.get(method, "doi.org")
 
 

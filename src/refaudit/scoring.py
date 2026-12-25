@@ -344,6 +344,34 @@ def _classify_field(
     return "mismatch", None
 
 
+def _page_range(value: str) -> tuple[str, str]:
+    first, _, last = re.sub(r"\s*[-‐‑‒–—―−]+\s*", "-", value.strip().casefold()).partition("-")
+    if last.isdecimal() and (digits := re.search(r"\d+$", first)):
+        if len(last) < len(digits[0]):
+            last = first[:-len(last)] + last
+    return first, last
+
+
+def _page_conflicts(reference: ReferenceRecord, candidate: ReferenceRecord) -> list[dict]:
+    conflicts = []
+    for name, left, right in (
+        ("volume", reference.volume, candidate.volume),
+        ("issue", reference.issue, candidate.issue),
+        ("page", reference.page or reference.article_number, candidate.page or candidate.article_number),
+    ):
+        if not left or not right:
+            continue
+        if name == "page":
+            first, last = _page_range(left)
+            other_first, other_last = _page_range(right)
+            if first == other_first and (not last or not other_last or last == other_last):
+                continue
+        elif _normalize_numeric(left) == _normalize_numeric(right):
+            continue
+        conflicts.append({"field": name, "input_value": left, "candidate_value": right})
+    return conflicts
+
+
 def _build_field_diffs(
     reference: ReferenceRecord,
     candidate: ReferenceRecord,
@@ -433,6 +461,7 @@ def _build_field_diffs(
             "reason": reason,
             "score": round(score_value, 3),
         }
+    diffs["pages"]["conflicts"] = _page_conflicts(reference, candidate)
     return diffs
 
 
